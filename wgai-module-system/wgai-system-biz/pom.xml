@@ -1,0 +1,199 @@
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+		 xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+		 xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+	<parent>
+		<groupId>org.jeecgframework.boot</groupId>
+		<artifactId>wgai-module-system</artifactId>
+		<version>3.4.3</version>
+	</parent>
+	<modelVersion>4.0.0</modelVersion>
+
+	<artifactId>wgai-system-biz</artifactId>
+	<repositories>
+		<repository>
+			<id>jitpack.io</id>
+			<url>https://jitpack.io</url>
+		</repository>
+	</repositories>
+	<dependencies>
+		<dependency>
+			<groupId>com.hikvision.ga</groupId>
+			<artifactId>artemis-http-client</artifactId>
+			<version>1.1.3</version>
+		</dependency>
+		<dependency>
+			<groupId>org.jeecgframework.boot</groupId>
+			<artifactId>wgai-system-local-api</artifactId>
+		</dependency>
+		<dependency>
+			<groupId>org.hibernate</groupId>
+			<artifactId>hibernate-core</artifactId>
+		</dependency>
+		<dependency>
+			<groupId>org.jeecgframework.boot</groupId>
+			<artifactId>hibernate-re</artifactId>
+		</dependency>
+
+		<dependency>
+			<groupId>com.lmax</groupId>
+			<artifactId>disruptor</artifactId>
+			<version>3.4.4</version>
+		</dependency>
+
+		<dependency>
+			<groupId>com.github.s7connector</groupId>
+			<artifactId>s7connector</artifactId>
+			<version>2.1</version>
+		</dependency>
+
+
+		<dependency>
+			<groupId>com.github.xingshuangs</groupId>
+			<artifactId>iot-communication</artifactId>
+			<version>1.5.0</version>
+		</dependency>
+		<!-- easyAi -->
+<!--		<dependency>-->
+<!--			<groupId>com.wlld</groupId>-->
+<!--			<artifactId>easyAi</artifactId>-->
+<!--			<version>1.1.7</version>-->
+<!--		</dependency>-->
+		<!--  当你在寻找这个jar包的时候我已经知道你没有阅读代码 因为此jar包就在代码中 你还在苦苦寻找-->
+<!--		<dependency>-->
+<!--			<groupId>sherpa.onnx.java</groupId>-->
+<!--			<artifactId>k2fsa</artifactId>-->
+<!--			<version>0.0.2</version>-->
+<!--		</dependency>-->
+
+		<!-- ⚠⚠ sherpa-onnx 和 onnxruntime 两个版本必须配套升降，不能只动一个 ⚠⚠
+
+		     进程里只能有一份 onnxruntime.dll —— Windows 加载器按模块名去重，
+		     谁先 load 谁说了算，后来者自带的那份直接被跳过（改文件名也没用，
+		     sherpa-onnx-jni.dll 的导入表里写死了 "onnxruntime.dll" 这个名字）。
+		     所以 sherpa 和下面 YOLO/OCR/人脸用的 ORT 共用同一份，版本必须能同时满足两边。
+
+		     ORT 的 C API 向后兼容：新版支持所有旧 API 版本，所以只要 ORT 够新就行。
+		       sherpa 1.13.7  需要 API 27  -> ORT >= 1.22
+		       sherpa 1.12.10 需要 API 17  -> ORT >= 1.17
+
+		     曾经踩过：sherpa 升到 1.13.7 但 ORT 还是 1.17.0，
+		     sherpa 向它要 API 27 拿到 null 后直接解引用 ->
+		     EXCEPTION_ACCESS_VIOLATION，整个 JVM 挂掉（不是 Java 异常，catch 不住）。
+		     报错特征：The requested API version [27] is not available, only [1, 17] supported
+
+		     另注：1.13.x 只发布在 JitPack（见上面 repositories），Maven Central / aliyun 没有。 -->
+<!--		<dependency>-->
+<!--			<groupId>sherpa.onnx.java</groupId>-->
+<!--			<artifactId>k2fsa</artifactId>-->
+<!--			<version>1.12.10</version>-->
+<!--		</dependency>-->
+
+
+<!--		<dependency>-->
+<!--			<groupId>sherpa.onnx.java</groupId>-->
+<!--			<artifactId>k2fsa.native.win</artifactId>-->
+<!--			<version>1.12.10</version>-->
+<!--		</dependency>-->
+
+
+		<dependency>
+			<groupId>com.github.k2-fsa.sherpa-onnx</groupId>
+			<artifactId>sherpa-onnx-jvm</artifactId>
+			<version>1.13.7</version>
+		</dependency>
+
+		<!-- 2. Platform native lib — pick ONE for your target platform -->
+		<dependency>
+			<groupId>com.github.k2-fsa.sherpa-onnx</groupId>
+			<artifactId>sherpa-onnx-native-lib-win-x64</artifactId>
+			<version>1.13.7</version>
+		</dependency>
+
+<!--		<dependency>-->
+<!--			<groupId>com.github.k2-fsa.sherpa-onnx</groupId>-->
+<!--			<artifactId>sherpa-onnx-native-lib-linux-x64</artifactId>-->
+<!--			<version>1.13.7</version>-->
+<!--		</dependency>-->
+
+<!--		<dependency>-->
+<!--			<groupId>sherpa.onnx.java</groupId>-->
+<!--			<artifactId>k2fsa.native.linux</artifactId>-->
+<!--			<version>1.12.10</version>-->
+<!--		</dependency>-->
+		<!-- 企业微信/钉钉 api -->
+		<dependency>
+			<groupId>org.jeecgframework</groupId>
+			<artifactId>jeewx-api</artifactId>
+		</dependency>
+		<!-- 积木报表 -->
+		<dependency>
+			<groupId>org.jeecgframework.jimureport</groupId>
+			<artifactId>jimureport-spring-boot-starter</artifactId>
+		</dependency>
+		<dependency>
+			<groupId>org.openpnp</groupId>
+			<artifactId>opencv</artifactId>
+			<version>4.8.1-0</version>
+			<!--			<version>3.4.16</version>-->
+
+		</dependency>
+		<!-- cuda 12.x gpu cuda加速  50 系列-->
+
+<!--		<dependency>-->
+<!--			<groupId>com.microsoft.onnxruntime</groupId>-->
+<!--			<artifactId>onnxruntime_gpu</artifactId>-->
+<!--			<version>1.27.0</version>-->
+<!--		</dependency>-->
+
+<!--		<dependency>-->
+<!--			<groupId>com.microsoft.onnxruntime</groupId>-->
+<!--			<artifactId>onnxruntime_gpu</artifactId>-->
+<!--			<version>1.23.0</version>-->
+<!--		</dependency>-->
+<!--		<dependency>-->
+<!--			<groupId>com.microsoft.onnxruntime</groupId>-->
+<!--			<artifactId>onnxruntime</artifactId>-->
+<!--			<version>1.19.2</version>-->
+<!--		</dependency>-->
+
+		<!--当前1.17干掉-->
+		<dependency>
+			<groupId>com.microsoft.onnxruntime</groupId>
+			<artifactId>onnxruntime</artifactId>
+			<version>1.29.0</version>
+		</dependency>
+
+		<dependency>
+			<groupId>com.github.xingshuangs</groupId>
+			<artifactId>iot-communication</artifactId>
+			<version>1.5.0</version>
+		</dependency>
+		<dependency>
+			<groupId>org.bytedeco</groupId>
+			<artifactId>javacv-platform</artifactId>
+			<!-- FFmpeg 8.0.1: supports legacy HEVC FLV CodecID 12 and Enhanced FLV. -->
+			<version>1.5.13</version>
+		</dependency>
+
+<!--		<dependency>-->
+<!--			<groupId>net.ailemon.asrt</groupId>-->
+<!--			<artifactId>sdk</artifactId>-->
+<!--			<version>1.0-alpha1</version>-->
+<!--		</dependency>-->
+        <dependency>
+            <groupId>org.projectlombok</groupId>
+            <artifactId>lombok</artifactId>
+        </dependency>
+
+		<!-- 积木报表 mongo redis 支持包
+        <dependency>
+            <groupId>org.jeecgframework.jimureport</groupId>
+            <artifactId>jimureport-nosql-starter</artifactId>
+        </dependency>-->
+
+
+
+
+	</dependencies>
+	
+</project>

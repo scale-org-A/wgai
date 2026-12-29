@@ -1,0 +1,598 @@
+package org.jeecg.modules.demo.video.util;
+
+import lombok.extern.slf4j.Slf4j;
+import org.bytedeco.ffmpeg.global.avutil;
+import org.bytedeco.javacv.*;
+import org.bytedeco.javacv.Frame;
+import org.jeecg.modules.demo.video.entity.TabAiSubscriptionNew;
+import org.jeecg.modules.demo.video.util.reture.retureBoxInfo;
+import org.jeecg.modules.tab.AIModel.NetPush;
+import org.opencv.core.Mat;
+import org.opencv.imgcodecs.Imgcodecs;
+import org.springframework.data.redis.core.RedisTemplate;
+
+import java.awt.image.BufferedImage;
+import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.text.SimpleDateFormat;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.Stream;
+
+
+import static org.jeecg.modules.tab.AIModel.AIModelYolo3.bufferedImageToMat;
+
+/**
+ * 优化后的视频处理器 - 解决延迟累积和线程无法终止问题
+ * @author wggg
+ * @date 2025/5/20 17:41
+ */
+@Slf4j
+public class VideoReadPicNewOptimized implements Runnable {
+
+    private static final ThreadLocal<TabAiSubscriptionNew> threadLocalPushInfo = new ThreadLocal<>();
+    private final ThreadLocal<identifyTypeNew> identifyTypeNewLocal = ThreadLocal.withInitial(identifyTypeNew::new);
+
+    private final ThreadLocal<Java2DFrameConverter> converterLocal = ThreadLocal.withInitial(Java2DFrameConverter::new);
+    private final TabAiSubscriptionNew tabAiSubscriptionNew;
+    private final RedisTemplate redisTemplate;
+    private final String streamId;
+    // 关键修改1：使用独立的线程池，支持强制终止
+    private final ExecutorService processingExecutor;
+    private final AtomicBoolean forceShutdown = new AtomicBoolean(false);
+    private final Set<Future<?>> activeTasks = ConcurrentHashMap.newKeySet();
+
+    // 关键修改2：帧丢弃策略 - 解决延迟累积问题
+    private static final int MAX_PENDING_FRAMES = 3; // 最大排队帧数
+    private final AtomicInteger pendingFrames = new AtomicInteger(0);
+    private volatile long lastProcessTime = System.currentTimeMillis();
+
+    // 关键修改3：实时帧率控制
+    private static final long TARGET_FRAME_INTERVAL = 800; // 500ms一帧(2fps)
+    private volatile long lastFrameTime = 0;
+
+    // OpenCV DNN 优化 - 线程本地存储
+    private static final ThreadLocal<Map<String, org.opencv.dnn.Net>> DNN_NET_CACHE =
+            ThreadLocal.withInitial(() -> new HashMap<>());
+
+    // 性能监控
+    private final AtomicLong processedFrames = new AtomicLong(0);
+    private final AtomicLong droppedFrames = new AtomicLong(0);
+    private volatile long lastLogTime = 0;
+
+    // 资源管理
+    private static volatile Java2DFrameConverter SHARED_CONVERTER;
+    private final BlockingQueue<Mat> matPool = new LinkedBlockingQueue<>(20); // 减小池大小
+    private final BlockingQueue<BufferedImage> imagePool = new LinkedBlockingQueue<>(20);
+
+    public VideoReadPicNewOptimized(TabAiSubscriptionNew tabAiSubscriptionNew, RedisTemplate redisTemplate) {
+        this.tabAiSubscriptionNew = tabAiSubscriptionNew;
+        this.redisTemplate = redisTemplate;
+        this.streamId=tabAiSubscriptionNew.getId();
+        // 创建专用线程池 - 支持强制终止
+        this.processingExecutor = new ThreadPoolExecutor(
+                2, // 核心线程数减少
+                4, // 最大线程数减少
+                60L, TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(10), // 限制队列大小，防止积压
+                r -> {
+                    Thread t = new Thread(r, "VideoProcessor-" + tabAiSubscriptionNew.getName());
+                    t.setDaemon(true); // 设置为守护线程
+                    return t;
+                },
+                new ThreadPoolExecutor.CallerRunsPolicy() // 队列满时在调用线程执行
+        );
+    }
+
+    @Override
+    public void run() {
+        threadLocalPushInfo.set(tabAiSubscriptionNew);
+        FFmpegFrameGrabber grabber = null;
+
+        try {
+            grabber = createOptimizedGrabber();
+            identifyTypeNew identifyTypeAll = identifyTypeNewLocal.get();
+            List<NetPush> netPushList = tabAiSubscriptionNew.getNetPushList();
+
+            Frame frame;
+            int consecutiveNullFrames = 0;
+
+            while (!forceShutdown.get()) {
+                // 检查停止标志 - 更频繁的检查
+                if (!isStreamActive()) {
+                    log.warn("[主动停止推送]{}", tabAiSubscriptionNew.getName());
+                    break;
+                }
+
+                frame = grabber.grabImage();
+                if (frame == null) {
+                    consecutiveNullFrames++;
+                    if (consecutiveNullFrames > 10) {
+                        log.info("[连续空帧过多，重启视频流]");
+                        grabber = restartGrabber(grabber);
+                        consecutiveNullFrames = 0;
+                    }
+                    Thread.sleep(100); // 减少等待时间
+                    continue;
+                }
+                consecutiveNullFrames = 0;
+
+                // 关键修改4：严格的实时帧率控制
+                long currentTime = System.currentTimeMillis();
+                if (currentTime - lastFrameTime < TARGET_FRAME_INTERVAL) {
+                    frame.close(); // 立即释放不需要的帧
+                    continue;
+                }
+                lastFrameTime = currentTime;
+
+                // 关键修改5：队列长度控制 - 防止延迟累积
+                if (pendingFrames.get() >= MAX_PENDING_FRAMES) {
+                    log.debug("[丢弃帧以防止延迟累积] 当前排队: {}", pendingFrames.get());
+                    frame.close();
+                    droppedFrames.incrementAndGet();
+                    continue;
+                }
+
+                // 异步处理帧 - 改进版
+                processFrameAsyncOptimized(frame, netPushList, identifyTypeAll);
+
+                // 性能监控
+                logPerformanceStats();
+            }
+
+        } catch (Exception exception) {
+            log.error("[处理异常]", exception);
+        } finally {
+            log.info("[开始清理资源]");
+            forceCleanup(grabber);
+        }
+    }
+
+    /**
+     * 关键修改6：优化的异步帧处理 - 解决延迟问题
+     */
+    private void processFrameAsyncOptimized(Frame frame, List<NetPush> netPushList, identifyTypeNew identifyTypeAll) {
+        if (forceShutdown.get()) {
+            frame.close();
+            return;
+        }
+        // 创建Frame的副本
+        Frame frameClone = null;
+        try {
+            frameClone = frame.clone();
+        } catch (Exception e) {
+            log.error("[Frame克隆失败]: {}", e.getMessage());
+            processedFrames.decrementAndGet();
+            return;
+        }
+        pendingFrames.incrementAndGet();
+        final Frame finalFrame = frameClone;
+        Future<?> future = processingExecutor.submit(() -> {
+            long startTime = System.currentTimeMillis();
+            BufferedImage image = null;
+            Mat matInfo = null;
+
+            try {
+                // 快速检查是否需要终止
+                if (forceShutdown.get()) {
+                    return;
+                }
+
+                // 快速转换
+                Java2DFrameConverter converter = converterLocal.get();
+                image = converter.getBufferedImage(finalFrame);
+
+                if (image == null || image.getWidth() <= 0 || image.getHeight() <= 0) {
+                    return;
+                }
+
+                // 再次检查终止标志
+                if (forceShutdown.get()) {
+                    return;
+                }
+
+                matInfo = bufferedImageToMat(image);
+                if (matInfo == null || matInfo.empty()) {
+                    return;
+                }
+
+                // 处理推理 - 加入超时控制
+                long inferenceStart = System.currentTimeMillis();
+                for (NetPush netPush : netPushList) {
+                    if (forceShutdown.get()) {
+                        break;
+                    }
+
+                    // 检查单个推理超时(3秒)
+                    if (System.currentTimeMillis() - inferenceStart > 10000) {
+                        log.warn("[推理超时，跳过剩余处理]");
+                        break;
+                    }
+
+                    Mat mat = getMat();
+                    try {
+                        matInfo.copyTo(mat);
+                        processNetPushOptimized(mat, netPush, identifyTypeAll);
+                    } finally {
+                        returnMat(mat);
+                    }
+                }
+
+                processedFrames.incrementAndGet();
+                lastProcessTime = System.currentTimeMillis();
+                //setBeforeImg(matInfo,"cc");
+                // 性能警告
+                long totalTime = System.currentTimeMillis() - startTime;
+                if (totalTime > 2000) {
+                    log.warn("[帧处理耗时过长: {}ms] 可能导致延迟累积", totalTime);
+                }
+
+            } catch (Exception e) {
+                log.error("[帧处理异常]", e);
+            } finally {
+                // 快速资源清理
+                if (matInfo != null) {
+                    returnMat(matInfo);
+                }
+                if (image != null) {
+                    returnBufferedImage(image);
+                }
+                if (frame != null) {
+                    frame.close();
+                }
+                pendingFrames.decrementAndGet();
+            }
+        });
+
+        // 跟踪活跃任务
+        activeTasks.add(future);
+
+        // 清理已完成的任务
+        activeTasks.removeIf(Future::isDone);
+    }
+
+    /**
+     * 关键修改7：优化的推理处理 - 使用线程本地DNN网络
+     */
+    private void processNetPushOptimized(Mat mat, NetPush netPush, identifyTypeNew identifyTypeAll) {
+        try {
+            if (forceShutdown.get()) {
+                return;
+            }
+
+            // 使用线程本地的DNN网络缓存
+//            String modelKey = netPush.getTabAiModel().getAiName();
+//            Map<String, org.opencv.dnn.Net> netCache = DNN_NET_CACHE.get();
+//
+//            org.opencv.dnn.Net dnnNet = netCache.get(modelKey);
+//            if (dnnNet == null) {
+//                // 创建新的DNN网络实例 - 线程安全
+//                dnnNet = cloneDnnNet(netPush.getNet());
+//                // 关键修改8：OpenCV DNN线程优化
+//                dnnNet.setPreferableBackend(org.opencv.dnn.Dnn.DNN_BACKEND_OPENCV);
+//                dnnNet.setPreferableTarget(org.opencv.dnn.Dnn.DNN_TARGET_CPU);
+//                // 设置线程数为1，避免线程竞争
+//                org.opencv.core.Core.setNumThreads(1);
+//
+//                netCache.put(modelKey, dnnNet);
+//                log.info("[创建线程本地DNN网络] 模型: {}", modelKey);
+//            }
+
+            if (netPush.getIsBefor() == 1) {
+                processWithPredecessorsOptimized(mat, netPush, identifyTypeAll);
+            } else {
+                executeDetectionOptimized(mat, netPush, identifyTypeAll);
+            }
+
+        } catch (Exception e) {
+            log.error("[处理NetPush异常] 模型: {}",
+                    netPush.getTabAiModel() != null ? netPush.getTabAiModel().getAiName() : "unknown", e);
+        }
+    }
+
+    /**
+     * 克隆DNN网络 - 为每个线程创建独立实例
+     */
+    private org.opencv.dnn.Net cloneDnnNet(org.opencv.dnn.Net originalNet) {
+        // 这里需要根据你的实际情况实现DNN网络克隆
+        // 一般是重新加载模型文件
+        return originalNet; // 临时返回原网络，需要根据实际情况修改
+    }
+
+    private void executeDetectionOptimized(Mat mat, NetPush netPush, identifyTypeNew identifyTypeAll) {
+        try {
+            if (forceShutdown.get()) {
+                return;
+            }
+
+            // 添加推理超时检查
+            long inferenceStart = System.currentTimeMillis();
+
+            if ("1".equals(netPush.getModelType())) {
+                identifyTypeAll.detectObjectsDify(tabAiSubscriptionNew, mat, netPush, redisTemplate,null);
+            } else {
+                identifyTypeAll.detectObjectsDifyV5(tabAiSubscriptionNew, mat, netPush, redisTemplate,null);
+            }
+
+            long inferenceTime = System.currentTimeMillis() - inferenceStart;
+            if (inferenceTime > 1000) {
+                log.warn("[推理耗时过长: {}ms] 模型: {}", inferenceTime, netPush.getTabAiModel().getAiName());
+            }
+
+        } catch (Exception e) {
+            log.error("[执行检测异常] 模型类型: {}", netPush.getModelType(), e);
+        }
+    }
+
+    private void processWithPredecessorsOptimized(Mat mat, NetPush netPush, identifyTypeNew identifyTypeAll) {
+        List<NetPush> before = netPush.getListNetPush();
+        if (before == null || before.isEmpty()) {
+            return;
+        }
+
+        for (int i = 0; i < before.size(); i++) {
+            if (forceShutdown.get()) {
+                break;
+            }
+
+            NetPush beforePush = before.get(i);
+
+            if (i == 0) {
+                boolean validationPassed = true;//validateFirstModelOptimized(mat, beforePush, identifyTypeAll);
+                if (!validationPassed) {
+                    break;
+                }
+            } else {
+                executeDetectionOptimized(mat, beforePush, identifyTypeAll);
+            }
+        }
+    }
+
+//    private boolean validateFirstModelOptimized(Mat mat, NetPush beforePush, identifyTypeNew identifyTypeAll) {
+//        try {
+//            if (forceShutdown.get()) {
+//                return false;
+//            }
+//
+//            if ("1".equals(beforePush.getModelType())) {
+//                return identifyTypeAll.detectObjects(
+//                        tabAiSubscriptionNew, mat, beforePush.getNet(),
+//                        beforePush.getClaseeNames(), beforePush);
+//            } else {
+//                return identifyTypeAll.detectObjectsV5(
+//                        tabAiSubscriptionNew, mat, beforePush.getNet(),
+//                        beforePush.getClaseeNames(), beforePush);
+//            }
+//        } catch (Exception e) {
+//            log.error("[验证模型异常]", e);
+//            return false;
+//        }
+//    }
+
+    private retureBoxInfo validateFirstModelOptimized(Mat mat, NetPush netPush, identifyTypeNew identifyType) {
+        try {
+            if (forceShutdown.get()) {
+                return null;
+            }
+            if ("1".equals(netPush.getModelType())) {
+                return identifyType.detectObjects(tabAiSubscriptionNew, mat, netPush.getNet(),
+                        netPush.getClaseeNames(), netPush);
+            } else {
+                return identifyType.detectObjectsV5(tabAiSubscriptionNew, mat, netPush.getNet(),
+                        netPush.getClaseeNames(), netPush,redisTemplate);
+            }
+        } catch (Exception e) {
+            log.error("[模型验证异常]", e);
+            return null;
+        }
+    }
+
+    /**
+     * 关键修改9：强制清理 - 确保线程能够终止
+     */
+    private void forceCleanup(FFmpegFrameGrabber grabber) {
+        log.info("[开始强制清理] 流: {}", tabAiSubscriptionNew.getName());
+
+        // 1. 设置强制停止标志
+        forceShutdown.set(true);
+
+        // 2. 取消所有活跃任务
+        log.info("[取消活跃任务数量: {}]", activeTasks.size());
+        activeTasks.forEach(future -> {
+            if (!future.isDone()) {
+                boolean cancelled = future.cancel(true);
+                log.debug("[任务取消结果: {}]", cancelled);
+            }
+        });
+        activeTasks.clear();
+
+        // 3. 强制关闭线程池
+        processingExecutor.shutdown();
+        try {
+            if (!processingExecutor.awaitTermination(5, TimeUnit.SECONDS)) {
+                List<Runnable> pendingTasks = processingExecutor.shutdownNow();
+                log.warn("[强制终止线程池，剩余任务: {}]", pendingTasks.size());
+
+                // 再等待2秒
+                if (!processingExecutor.awaitTermination(2, TimeUnit.SECONDS)) {
+                    log.error("[线程池无法完全终止]");
+                }
+            }
+        } catch (InterruptedException e) {
+            processingExecutor.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
+
+        // 4. 释放视频资源
+        if (grabber != null) {
+            try { grabber.stop(); } catch (Exception ignored) {}
+            try { grabber.release(); } catch (Exception ignored) {}
+        }
+
+        // 5. 清理对象池
+        clearObjectPools();
+
+        // 6. 清理ThreadLocal
+        try {
+            DNN_NET_CACHE.remove();
+            identifyTypeNewLocal.remove();
+            threadLocalPushInfo.remove();
+        } catch (Exception e) {
+            log.warn("[ThreadLocal清理异常]", e);
+        }
+
+        log.info("[强制清理完成] 流: {}", tabAiSubscriptionNew.getName());
+    }
+
+    private void clearObjectPools() {
+        Mat mat;
+        while ((mat = matPool.poll()) != null) {
+            try {
+                mat.release();
+            } catch (Exception e) {
+                log.debug("[Mat释放异常]", e);
+            }
+        }
+        imagePool.clear();
+    }
+
+    private void logPerformanceStats() {
+        long currentTime = System.currentTimeMillis();
+        if (currentTime - lastLogTime > 30000) { // 每30秒
+            long processed = processedFrames.get();
+            long dropped = droppedFrames.get();
+            int pending = pendingFrames.get();
+
+            // 计算实时延迟
+            long processingDelay = currentTime - lastProcessTime;
+
+            log.info("[性能统计] 已处理: {}, 丢弃: {}, 排队中: {}, 处理延迟: {}ms, 丢帧率: {}%",
+                    processed, dropped, pending, processingDelay,
+                    processed > 0 ? (double) dropped / (processed + dropped) * 100 : 0);
+
+            lastLogTime = currentTime;
+        }
+    }
+
+
+    private Mat getMat() {
+        Mat mat = matPool.poll();
+        return mat != null ? mat : new Mat();
+    }
+
+    private void returnMat(Mat mat) {
+        if (mat != null && !mat.empty()) {
+            if (matPool.size() < 20) {
+                matPool.offer(mat);
+            } else {
+                mat.release();
+            }
+        }
+    }
+
+    private BufferedImage getBufferedImage(int width, int height, int type) {
+        BufferedImage image = imagePool.poll();
+        if (image != null && image.getWidth() == width &&
+                image.getHeight() == height && image.getType() == type) {
+            return image;
+        }
+        return new BufferedImage(width, height, type);
+    }
+
+    private void returnBufferedImage(BufferedImage image) {
+        if (image != null && imagePool.size() < 20) {
+            imagePool.offer(image);
+        }
+    }
+
+    private boolean isStreamActive() {
+        try {
+            return RedisCacheHolder.get(tabAiSubscriptionNew.getId() + "newRunPush");
+        } catch (Exception e) {
+            log.warn("[检查流状态异常]", e);
+            return false;
+        }
+    }
+
+    private FFmpegFrameGrabber restartGrabber(FFmpegFrameGrabber grabber) throws Exception {
+        if (grabber != null) {
+            grabber.stop();
+            grabber.release();
+        }
+        return createOptimizedGrabber();
+    }
+
+    public FFmpegFrameGrabber createOptimizedGrabber() throws Exception {
+
+        // 第一步：先探测流信息
+        FFmpegFrameGrabber probe = new FFmpegFrameGrabber(tabAiSubscriptionNew.getBeginEventTypes());
+        probe.setOption("rtsp_transport", "tcp");
+        probe.setOption("stimeout", "5000000");
+        probe.start();
+        String codecName = probe.getVideoCodecName();
+        int codecId = probe.getVideoCodec();
+        probe.stop();
+        probe.close();
+        probe.release();
+        log.info(" 检测到视频编码: " + codecName + " (ID=" + codecId + ")");
+        FFmpegFrameGrabber grabber = new FFmpegFrameGrabber(tabAiSubscriptionNew.getBeginEventTypes());
+
+        // GPU设置
+        if (tabAiSubscriptionNew.getEventTypes().equals("1")) {
+
+
+            grabber.setOption("hwaccel", "cuda");
+            grabber.setOption("hwaccel_device", "0");
+            grabber.setOption("hwaccel_output_format", "cuda");
+            log.info("[使用GPU_CUDA加速解码]");
+        }else if(tabAiSubscriptionNew.getEventTypes().equals("4")){
+            //intel 加速
+            grabber.setOption("hwaccel", "qsv");          // Intel QuickSync
+            //grabber.setVideoCodecName("hevc_qsv");         // H.265 QSV
+            if ("h264".equalsIgnoreCase(codecName)) {
+                grabber.setVideoCodecName("h264_qsv");
+            } else if ("hevc".equalsIgnoreCase(codecName) || "hevc1".equalsIgnoreCase(codecName)) {
+                grabber.setVideoCodecName("hevc_qsv");
+            }
+            log.info("[使用Intel加速解码]");
+        }
+        // 基础设置
+        grabber.setOption("loglevel", "-8");
+        grabber.setOption("rtsp_transport", "tcp");
+        grabber.setOption("rtsp_flags", "prefer_tcp");
+        grabber.setOption("stimeout", "3000000");
+
+        grabber.setPixelFormat(avutil.AV_PIX_FMT_BGR24);
+
+        // 实时流优化
+        grabber.setOption("fflags", "nobuffer+flush_packets");
+        grabber.setOption("flags", "low_delay");
+        grabber.setOption("max_delay", "500000");
+        grabber.setOption("buffer_size", "512000"); // 减小缓冲区
+        grabber.setOption("fflags", "nobuffer+flush_packets+discardcorrupt");
+        grabber.setOption("flags", "low_delay");
+        grabber.setOption("flags2", "fast");
+        grabber.setOption("err_detect", "compliant");   // 严格错误检测
+        grabber.setOption("framedrop", "1");
+
+        // 严格的实时设置
+        grabber.setFrameRate(2.0); // 2fps
+        grabber.setOption("r", "2"); // 输入帧率限制
+
+        grabber.start();
+        return grabber;
+    }
+
+    /**
+     * 外部调用的停止方法
+     */
+    public void forceStop() {
+        log.info("[外部请求强制停止] 流: {}", tabAiSubscriptionNew.getName());
+        forceShutdown.set(true);
+    }
+}
